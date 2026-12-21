@@ -64,7 +64,8 @@ export interface AiCallSettings extends AiResilienceSettings {
    * the longest pause you expect, such as a model that reasons silently or a tool the provider runs. `generateText()`
    * and `generateObject()` ignore it. Default: none; `false` turns off one set for the model or in `defaults`.
    *
-   * With agent functions, use `ai` 7.0.136 or later: before it, the time they take counts as a pause.
+   * Needs `ai` 7.0.136 or later: before it, the time agent functions take counts as a pause. It starts at the first
+   * chunk with content, so it doesn't catch a stall right after a thinking block or a tool call opens, before any.
    */
   chunkTimeout?: Duration | false;
   /** Generation settings passed to the model. */
