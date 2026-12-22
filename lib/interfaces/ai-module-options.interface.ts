@@ -58,6 +58,16 @@ export interface AiResilienceSettings {
 
 /** Settings a language model, the module's `defaults` and each call can set. Each field resolves call, model, defaults. */
 export interface AiCallSettings extends AiResilienceSettings {
+  /**
+   * The longest `streamText()` waits between two chunks of a model's response, where `timeout` ends at the first one.
+   * A stream that stalls for longer fails, without a retry or a fallback: part of the answer was sent. Set it above
+   * the longest pause you expect, such as a model that reasons silently or a tool the provider runs. `generateText()`
+   * and `generateObject()` ignore it. Default: none; `false` turns off one set for the model or in `defaults`.
+   *
+   * Needs `ai` 7.0.136 or later: before it, the time agent functions take counts as a pause. It starts at the first
+   * chunk with content, so it doesn't catch a stall right after a thinking block or a tool call opens, before any.
+   */
+  chunkTimeout?: Duration | false;
   /** Generation settings passed to the model. */
   maxOutputTokens?: number;
   temperature?: number;
