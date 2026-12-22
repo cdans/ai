@@ -1,6 +1,6 @@
 {
   "name": "@nestjs/ai",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Language models for NestJS: model calls with timeouts, retries and fallbacks, structured output, tools and agents, and streaming to the browser.",
   "keywords": [
     "nestjs",
