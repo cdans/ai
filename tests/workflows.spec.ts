@@ -17,7 +17,7 @@ import {
   type WorkflowContext,
 } from '@nestjs/workflows';
 import * as z from 'zod';
-import { AgentFunction, AiModule, type AgentFunctionContext, type AiCallDefaults } from '../lib/index.js';
+import { AgentFunction, AiModule, AiTools, type AgentFunctionContext, type AiCallDefaults } from '../lib/index.js';
 import { FakeModel, type FakeAnswer, type FakeModelCall } from '../lib/testing/index.js';
 import { AiAgents, AiWorkflowsModule } from '../lib/workflows/index.js';
 
@@ -40,6 +40,53 @@ class StoreTools {
   refund({ orderId }: { orderId: string }, ctx: AgentFunctionContext) {
     this.world.calls.push({ tool: 'refund', input: { orderId }, user: ctx.user, idempotencyKey: ctx.idempotencyKey });
     return { refunded: orderId };
+  }
+}
+
+@Injectable()
+class CalendarTools {
+  constructor(private readonly world: World) {}
+
+  @AgentFunction({
+    name: 'create-event',
+    inputSchema: z.object({ attendees: z.array(z.string()) }),
+    needsApproval: async ({ attendees }: { attendees: string[] }) => {
+      checks.push(attendees.length);
+      return attendees.length > 0 && 'This sends invitations to other people.';
+    },
+  })
+  createEvent(input: { attendees: string[] }) {
+    this.world.calls.push({ tool: 'create-event', input, user: undefined });
+    return 'created';
+  }
+
+  @AgentFunction({ name: 'delete-calendar', needsApproval: true })
+  deleteCalendar() {
+    this.world.calls.push({ tool: 'delete-calendar', input: {}, user: undefined });
+    return 'deleted';
+  }
+
+  @AgentFunction({
+    name: 'broken-check',
+    needsApproval: () => {
+      throw new Error('settings are down');
+    },
+  })
+  brokenCheck() {
+    this.world.calls.push({ tool: 'broken-check', input: {}, user: undefined });
+    return 'done';
+  }
+}
+
+/** The inputs `create-event` was asked about, by number of attendees. */
+const checks: number[] = [];
+
+@Workflow('plan-day')
+class PlanDay {
+  constructor(private readonly agents: AiAgents) {}
+
+  run(ctx: WorkflowContext, options: { approve?: string[]; approvalTimeout?: '1h'; stepsPerInstance?: number }) {
+    return this.agents.run(ctx, { prompt: 'Plan my day', tools: [CalendarTools], ...options });
   }
 }
 
@@ -96,7 +143,7 @@ describe('durable agent runs', () => {
         AiModule.forRoot({ models: { default: model }, defaults: { retry: false, ...defaults } }),
         AiWorkflowsModule,
       ],
-      providers: [{ provide: World, useValue: world }, StoreTools, RefundRequest],
+      providers: [{ provide: World, useValue: world }, StoreTools, RefundRequest, CalendarTools, PlanDay],
     }).compile();
     app.useLogger(false);
     app.get(WorkflowStorage).registerSource(store);
@@ -413,5 +460,113 @@ describe('durable agent runs', () => {
     expect(status).toMatchObject({ status: 'failed' });
     expect(status!.error!.message).toContain("The call's budget is spent (40 tokens)");
     expect(model.calls).toHaveLength(2);
+  });
+
+  describe('agent functions with `needsApproval`', () => {
+    const event = (...attendees: string[]) => ({ name: 'create-event', input: { attendees } });
+    const ran = () => world.calls.map((call) => call.tool);
+
+    beforeEach(() => {
+      checks.length = 0;
+    });
+
+    it('waits only for the calls that ask, with their reason, and decides once across a restart', async () => {
+      const model = new FakeModel([{ toolCalls: [event(), event('bob')] }, 'Planned.']);
+      const first = await boot(model);
+      await first.client.start(PlanDay, {}, { id: 'day-1' });
+      await first.worker.drain();
+
+      expect(world.calls.map((call) => call.input)).toEqual([{ attendees: [] }]);
+      const [pending, ...others] = await first.agents.pendingApprovals('day-1');
+      expect(others).toEqual([]);
+      expect(pending).toEqual({
+        key: 'day-1:0:call-2',
+        runId: 'day-1',
+        toolCallId: 'call-2',
+        toolName: 'create-event',
+        input: { attendees: ['bob'] },
+        reason: 'This sends invitations to other people.',
+      });
+
+      const second = await restart(first.app, model);
+      await second.agents.approve(pending!.key);
+      await second.worker.drain();
+
+      expect(await second.client.getStatus('day-1')).toMatchObject({ status: 'completed', output: { text: 'Planned.' } });
+      expect(world.calls.map((call) => call.input)).toEqual([{ attendees: [] }, { attendees: ['bob'] }]);
+      expect(checks).toEqual([0, 1]);
+      expect(model.calls).toHaveLength(2);
+    });
+
+    it('takes the answers of several calls of a step in any order, also in a child workflow', async () => {
+      const model = new FakeModel([
+        { toolCalls: [event()] },
+        { toolCalls: [event('bob'), { name: 'delete-calendar' }] },
+        'Planned.',
+      ]);
+      const { client, worker, agents } = await boot(model);
+      await client.start(PlanDay, { stepsPerInstance: 1 }, { id: 'day-2' });
+      await worker.drain();
+
+      const [invite, remove] = await agents.pendingApprovals('day-2');
+      expect([invite!.toolName, remove!.toolName]).toEqual(['create-event', 'delete-calendar']);
+      await agents.reject(remove!.key, { reason: 'Keep it' });
+      await worker.drain();
+      expect(ran()).toEqual(['create-event']);
+      await agents.approve(invite!.key);
+      await worker.drain();
+
+      expect(await client.getStatus('day-2')).toMatchObject({ status: 'completed' });
+      expect(ran()).toEqual(['create-event', 'create-event']);
+      expect(model.lastCall!.toolResults).toContainEqual(
+        expect.objectContaining({ toolName: 'delete-calendar', output: 'The call was rejected: Keep it' }),
+      );
+    });
+
+    it('asks when the check itself fails', async () => {
+      const { client, worker, agents } = await boot(new FakeModel([{ toolCalls: [{ name: 'broken-check' }] }]));
+      await client.start(PlanDay, {}, { id: 'day-3' });
+      await worker.drain();
+
+      expect(await agents.pendingApprovals('day-3')).toHaveLength(1);
+      expect(ran()).toEqual([]);
+    });
+
+    it('asks for every call of a function that `approve` lists, and keeps the reason it gives', async () => {
+      const { client, worker, agents } = await boot(new FakeModel([{ toolCalls: [event(), event('bob')] }]));
+      await client.start(PlanDay, { approve: ['create-event'] }, { id: 'day-4' });
+      await worker.drain();
+
+      const pending = await agents.pendingApprovals('day-4');
+      expect(pending.map((call) => call.reason)).toEqual([undefined, 'This sends invitations to other people.']);
+      expect(ran()).toEqual([]);
+    });
+
+    it('does not run a call nobody approved within `approvalTimeout`', async () => {
+      const { client, worker } = await boot(new FakeModel([{ toolCalls: [{ name: 'delete-calendar' }] }, 'Not deleted.']));
+      await client.start(PlanDay, { approvalTimeout: '1h' }, { id: 'day-5' });
+      await worker.drain();
+      clock.advance('2h');
+      await worker.drain();
+
+      expect(await client.getStatus('day-5')).toMatchObject({ status: 'completed', output: { text: 'Not deleted.' } });
+      expect(ran()).toEqual([]);
+    });
+
+    it('lets a run go on whose function got a `needsApproval` after its call ran', async () => {
+      const model = new FakeModel(refundAnswers());
+      const first = await boot(model);
+      await first.client.start(RefundRequest, { email: 'Please refund ord_1', customer: 'alice' }, { id: 'day-6' });
+      await first.worker.drain();
+
+      const second = await restart(first.app, model);
+      second.app.get(AiTools).tools.get('find-order')!.needsApproval = true;
+      const [pending] = await second.agents.pendingApprovals('day-6');
+      await second.agents.approve(pending!.key);
+      await second.worker.drain();
+
+      expect(await second.client.getStatus('day-6')).toMatchObject({ status: 'completed' });
+      expect(ran()).toEqual(['find-order', 'refund']);
+    });
   });
 });

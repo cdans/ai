@@ -7,6 +7,7 @@ import { AiParamsFactory, recordHandlerParams } from '../context/ai-params.js';
 import { AiConfigurationError, AiToolError } from '../errors/ai.errors.js';
 import type { AgentFunctionContext, AgentFunctionOptions } from '../interfaces/agent-function.interface.js';
 import type { AiModuleOptions } from '../interfaces/ai-module-options.interface.js';
+import type { AiToolCall } from '../interfaces/ai-result.interface.js';
 import type { AiCaller, AiToolSelection } from '../interfaces/ai-tool.interface.js';
 import { toToolError } from '../utils/errors.util.js';
 import { assertProviderToolName } from '../utils/names.util.js';
@@ -126,6 +127,18 @@ export class AiTools implements OnModuleInit {
     return entries.length > 0
       ? Object.fromEntries(entries.map((entry) => [entry.name, (input: unknown) => this.approvalOf(entry, input)]))
       : undefined;
+  }
+
+  /** @internal The calls of a durable run's step whose functions ask for approval, each with the reason if it gives one. */
+  async approvalsOf(calls: AiToolCall[]): Promise<Array<{ toolCallId: string; reason?: string }>> {
+    const approvals = await Promise.all(
+      calls.map(async ({ toolCallId, toolName, input }) => {
+        const entry = this.tools.get(toolName);
+        const status = entry && (await this.approvalOf(entry, input));
+        return status ? [{ toolCallId, ...(typeof status === 'object' && status.reason && { reason: status.reason }) }] : [];
+      }),
+    );
+    return approvals.flat();
   }
 
   /** The approval a call needs, or `undefined` for none. A check that fails asks: nothing says the call is safe. */

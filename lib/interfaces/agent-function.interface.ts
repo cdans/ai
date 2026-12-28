@@ -27,9 +27,9 @@ export interface AgentFunctionOptions {
    * Whether a call waits for a person's approval before the method runs: `true`, or a function of the validated input,
    * which returns whether to ask, or a string to ask with that reason. `generateText()` and `streamText()` end while a
    * call waits (`pendingApprovals`), and the next call, with a `tool-approval-response` in its `messages`, runs or
-   * denies it. The function is evaluated again then, so it must change nothing; one that throws asks. Durable runs
-   * don't evaluate it: they list the functions that wait in `approve`. The reason needs `ai` 7.0.82 or later. Default:
-   * `false`.
+   * denies it. The function is evaluated again then, so it must change nothing; one that throws asks. The reason needs
+   * `ai` 7.0.82 or later there. A durable run evaluates it once, when the model has answered, and waits for
+   * `AiAgents.approve()` or `reject()`. Default: `false`.
    *
    * An approval is only as trustworthy as the conversation it is in: a browser that sends the whole history can forge
    * one. Keep the history on the server, and take only the person's answer from the request.

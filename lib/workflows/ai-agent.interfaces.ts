@@ -25,8 +25,9 @@ export interface AiAgentRunOptions {
   /** Agent function names and provider classes (all their agent functions), stored as names. */
   tools?: AiToolSelection;
   /**
-   * The agent functions, among `tools`, whose calls wait for a person's approval (`AiAgents.approve()` or `reject()`)
-   * before they run. A rejected call, or one nobody answered within `approvalTimeout`, is a tool error the model reads.
+   * The agent functions, among `tools`, whose calls always wait for a person's approval (`AiAgents.approve()` or
+   * `reject()`) in this run, whatever their `needsApproval` says. The calls of the others wait when their
+   * `needsApproval` asks for it. A rejected call, or one nobody answered within `approvalTimeout`, is a tool error the model reads.
    */
   approve?: string[];
   /** How long a call waits for its approval. Default: until it gets one (or the workflow's own timeout). */
@@ -79,4 +80,6 @@ export interface AiPendingApproval {
   toolCallId: string;
   toolName: string;
   input: unknown;
+  /** Why the function asks, when its `needsApproval` returned a string. */
+  reason?: string;
 }

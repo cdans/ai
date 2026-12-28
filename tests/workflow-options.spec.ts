@@ -1,21 +1,13 @@
-import { Injectable } from '@nestjs/common';
 import type { TestingModule } from '@nestjs/testing';
 import { Test } from '@nestjs/testing';
 import { WorkflowsModule, type WorkflowContext } from '@nestjs/workflows';
 import {
-  AgentFunction,
   AiConfigurationError,
   AiModule,
   type AiCallDefaults,
 } from '../lib/index.js';
 import { FakeModel } from '../lib/testing/index.js';
 import { AiAgents, AiWorkflowsModule } from '../lib/workflows/index.js';
-
-@Injectable()
-class RefundTools {
-  @AgentFunction({ needsApproval: true })
-  refund() {}
-}
 
 describe('durable agent run options', () => {
   let app: TestingModule | undefined;
@@ -33,7 +25,6 @@ describe('durable agent run options', () => {
         AiModule.forRoot({ models: { default: model }, defaults }),
         AiWorkflowsModule,
       ],
-      providers: [RefundTools],
     }).compile();
     app.useLogger(false);
     await app.init();
@@ -104,14 +95,5 @@ describe('durable agent run options', () => {
     const { agents, ctx, step } = await boot();
     expect(() => agents.run(ctx, { prompt: 'Hello', budget: { maxTokens: 1.5 } })).toThrow(AiConfigurationError);
     expect(step).not.toHaveBeenCalled();
-  });
-
-  it('refuses a function with `needsApproval` that `approve` does not list, before running', async () => {
-    const { agents, ctx, step } = await boot();
-    step.mockRejectedValue(new Error('The run started'));
-
-    expect(() => agents.run(ctx, { prompt: 'Hello', tools: ['refund'] })).toThrow(/"refund".*`approve`/);
-    expect(step).not.toHaveBeenCalled();
-    await expect(agents.run(ctx, { prompt: 'Hello', tools: ['refund'], approve: ['refund'] })).rejects.toThrow('The run started');
   });
 });

@@ -6,7 +6,7 @@ import { AI_MODULE_OPTIONS } from '../ai.constants.js';
 import { AiConfigurationError, AiError, AiToolError } from '../errors/ai.errors.js';
 import type { AiCallOptions } from '../interfaces/ai-call-options.interface.js';
 import type { AiCallDefaults, AiModuleOptions } from '../interfaces/ai-module-options.interface.js';
-import type { AiStep, AiTextResult, AiToolResult } from '../interfaces/ai-result.interface.js';
+import type { AiStep, AiTextResult, AiToolCall, AiToolResult } from '../interfaces/ai-result.interface.js';
 import type { AiUsage } from '../interfaces/ai-usage.interface.js';
 import { assertWithinBudget } from '../runtime/agent-loop.js';
 import type { StepOutcome } from '../runtime/steps.js';
@@ -58,8 +58,8 @@ interface AgentStatus {
 /**
  * The agent loop as a durable workflow: inside a `@Workflow()`'s `run()`, each model call is a step and each tool
  * call (an agent function's) another, so that a restart resumes where the run was, without calling a model or an agent
- * function again for what is journaled. Calls of the functions named in `approve` wait for a person
- * (`waitForSignal()`), for days if need be. After `stepsPerInstance` model calls the run goes on in a child workflow.
+ * function again for what is journaled. Calls of the functions named in `approve`, and those a function's own
+ * `needsApproval` asks for, wait for a person (`waitForSignal()`), for days if need be. After `stepsPerInstance` model calls the run goes on in a child workflow.
  *
  * ```ts
  * @Workflow('refund-request')
@@ -140,16 +140,19 @@ export class AiAgents {
       assertWithinBudget(settings, state.usage, state.cost);
 
       const index = state.index;
-      const { outcome, attempts } = await ctx.step(`model-${index}`, (step) =>
-        this.ai()
+      const { outcome, attempts, approvals } = await ctx.step(`model-${index}`, async (step) => {
+        const answer = await this.ai()
           .callModel(callOptions(settings), { index, messages: state.messages, signal: step.signal })
           .catch((error: unknown) => {
             // A mistake in the options fails the same way every time: not worth a durable retry.
             throw error instanceof AiConfigurationError ? new NonRetryableStepError(error.message) : error;
-          }),
-      );
+          });
+        // Journaled with the answer, not as a step of its own: a function that gets a `needsApproval` while runs are
+        // under way would add that step to their journals, and they would fail.
+        return { ...answer, approvals: await this.tools().approvalsOf(unansweredCalls(answer.outcome.step)) };
+      });
       const step = outcome.step as StepOutcome['step'];
-      const results = await this.runTools(ctx, settings, state, index, step);
+      const results = await this.runTools(ctx, settings, state, index, step, approvals);
 
       state.messages.push(...(outcome.responseMessages as ModelMessage[]));
       state.responseMessages.push(...(outcome.responseMessages as ModelMessage[]));
@@ -180,6 +183,8 @@ export class AiAgents {
     state: AgentState,
     index: number,
     step: StepOutcome['step'],
+    // Missing in the journal of a run that began before `needsApproval` was read here.
+    approvals: Array<{ toolCallId: string; reason?: string }> = [],
   ): Promise<AiToolResult[]> {
     // A call's id names its approval, its wait and its step: two calls with one id can't be told apart.
     const ids = new Set<string>();
@@ -193,18 +198,20 @@ export class AiAgents {
       ids.add(call.toolCallId);
     }
 
-    const answered = new Set(step.toolResults.map((result) => result.toolCallId));
-    const calls = step.toolCalls.filter((call) => !answered.has(call.toolCallId));
+    const calls = unansweredCalls(step);
+    const asked = new Map(approvals.map((approval) => [approval.toolCallId, approval]));
 
     // Every call of the step that needs approval is listed at once; they are answered in any order.
     const waiting = calls
-      .filter((call) => settings.approve.includes(call.toolName))
+      .filter((call) => settings.approve.includes(call.toolName) || asked.has(call.toolCallId))
       .map((call) => ({
         key: approvalKey(state.runId, index, call.toolCallId),
         runId: state.runId,
         toolCallId: call.toolCallId,
         toolName: call.toolName,
         input: call.input,
+        // Its `reason`, if the function gave one.
+        ...asked.get(call.toolCallId),
       }));
     if (waiting.length > 0) {
       ctx.setStatus({ pendingApprovals: waiting } satisfies AgentStatus);
@@ -255,16 +262,8 @@ export class AiAgents {
       throw new AiConfigurationError('AiAgents.run() takes options: { prompt } or { messages }, and the rest.');
     }
     const { tools, prompt: _prompt, messages: _messages, ...rest } = options;
-    const entries = tools?.length ? this.tools().resolve(tools) : [];
-    const names = entries.map((entry) => entry.name);
+    const names = tools?.length ? this.tools().resolve(tools).map((entry) => entry.name) : [];
     const approve = options.approve ?? [];
-    for (const { name, needsApproval } of entries) {
-      if (needsApproval && !approve.includes(name)) {
-        throw new AiConfigurationError(
-          `"${name}" has \`needsApproval\`, which durable runs don't evaluate: list it in \`approve\`, so that its calls wait.`,
-        );
-      }
-    }
     for (const name of approve) {
       if (!names.includes(name)) {
         throw new AiConfigurationError(`\`approve\` names "${name}", which is not one of the run's \`tools\`.`);
@@ -334,6 +333,12 @@ function initialMessages(options: AiAgentRunOptions): ModelMessage[] {
 function callOptions(settings: AgentSettings): AiCallOptions {
   const { approve: _approve, approvalTimeout: _timeout, stepsPerInstance: _steps, maxSteps: _max, budget: _budget, caller, tools, ...rest } = settings;
   return { ...rest, tools, caller: { ...(caller?.user !== undefined && { user: caller.user }), ...(caller?.scopes && { scopes: caller.scopes }) } };
+}
+
+/** The step's valid tool calls: `ai` answered the invalid ones. */
+function unansweredCalls(step: StepOutcome['step']): AiToolCall[] {
+  const answered = new Set(step.toolResults.map((result) => result.toolCallId));
+  return step.toolCalls.filter((call) => !answered.has(call.toolCallId));
 }
 
 /** The results of tool calls as the tool message the model reads next. */
